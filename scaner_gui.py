@@ -3,11 +3,10 @@ import sys
 import re
 import time
 import threading
-import queue
 import socket
 import ipaddress
 from datetime import datetime
-from typing import List, Dict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
@@ -20,26 +19,31 @@ from mac_vendor import MACVendorDB
 
 class WorkerSignals(QObject):
     log = pyqtSignal(str, str)
-    finished = pyqtSignal()
-    results = pyqtSignal(object, str)
+    progress = pyqtSignal(int, int)
+    finished = pyqtSignal(object, str)
+    stopped = pyqtSignal()
 
 
 class ScanWorker(QRunnable):
-    def __init__(self, func, *args, **kwargs):
+    def __init__(self, func, stop_flag, *args, **kwargs):
         super().__init__()
         self.func = func
+        self.stop_flag = stop_flag
         self.args = args
         self.kwargs = kwargs
         self.signals = WorkerSignals()
 
     def run(self):
         try:
-            result = self.func(*self.args, **self.kwargs)
-            self.signals.results.emit(result, "success")
+            result = self.func(self.stop_flag, *self.args, **self.kwargs)
+            if not self.stop_flag.is_set():
+                self.signals.finished.emit(result, "success")
         except Exception as e:
             self.signals.log.emit(f"Ошибка: {e}", "error")
+            self.signals.finished.emit([], "error")
         finally:
-            self.signals.finished.emit()
+            if self.stop_flag.is_set():
+                self.signals.stopped.emit()
 
 
 class MainWindow(QMainWindow):
@@ -50,6 +54,8 @@ class MainWindow(QMainWindow):
         self.mac_db = MACVendorDB()
         
         self.threadpool = QThreadPool()
+        self.current_worker = None
+        self.stop_flag = threading.Event()
         self.scanning = False
         
         self.init_ui()
@@ -59,15 +65,15 @@ class MainWindow(QMainWindow):
         self.log("Введите IP-адрес или диапазон для сканирования", "info")
 
     def init_ui(self):
-        self.setWindowTitle("Network Infrastructure Scanner")
-        self.setGeometry(100, 100, 1100, 800)
-        self.setMinimumSize(800, 600)
+        self.setWindowTitle("NetSpector - Network Infrastructure Scanner")
+        self.setGeometry(100, 100, 1200, 850)
+        self.setMinimumSize(900, 650)
         
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(8)
-        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(8, 8, 8, 8)
         
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -104,19 +110,32 @@ class MainWindow(QMainWindow):
         self.btn_export_html.clicked.connect(self.export_html)
         bottom_layout.addWidget(self.btn_export_html)
         
+        self.btn_export_csv = QPushButton("Экспорт в CSV")
+        self.btn_export_csv.clicked.connect(self.export_csv)
+        bottom_layout.addWidget(self.btn_export_csv)
+        
         bottom_layout.addStretch()
+        
+        self.btn_stop = QPushButton("Остановить")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setStyleSheet("background-color: #d9534f;")
+        self.btn_stop.clicked.connect(self.stop_scan)
+        bottom_layout.addWidget(self.btn_stop)
         
         self.btn_exit = QPushButton("Выход")
         self.btn_exit.clicked.connect(self.close)
         bottom_layout.addWidget(self.btn_exit)
         
         splitter.addWidget(bottom)
-        splitter.setSizes([500, 80])
+        splitter.setSizes([550, 80])
         
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_label = QLabel("Готов к работе")
         self.status_bar.addWidget(self.status_label)
+        
+        self.progress_label = QLabel("")
+        self.status_bar.addPermanentWidget(self.progress_label)
         
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(200)
@@ -126,16 +145,16 @@ class MainWindow(QMainWindow):
     def setup_network_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
         layout.setContentsMargins(20, 20, 20, 20)
         
         form_layout = QFormLayout()
         form_layout.setSpacing(8)
         
-        self.net_ip = QLineEdit("192.168.25.1-254")
+        self.net_ip = QLineEdit("192.168.1.1-254")
         form_layout.addRow("IP-диапазон:", self.net_ip)
         
-        hint = QLabel("Пример: 192.168.1.1-254 или 192.168.1.0/24")
+        hint = QLabel("Пример: 192.168.1.1-254, 192.168.1.0/24, 10.0.0.1-100, 172.16.0.0/16")
         hint.setStyleSheet("color: gray; font-size: 9pt")
         form_layout.addRow("", hint)
         
@@ -147,14 +166,18 @@ class MainWindow(QMainWindow):
         
         self.net_threads = QSpinBox()
         self.net_threads.setRange(1, 500)
-        self.net_threads.setValue(150)
+        self.net_threads.setValue(200)
+        self.net_threads.setSuffix(" потоков")
         form_layout.addRow("Количество потоков:", self.net_threads)
         
         layout.addLayout(form_layout)
         
+        btn_layout = QHBoxLayout()
         btn = QPushButton("Начать сканирование")
         btn.clicked.connect(self.start_network_scan)
-        layout.addWidget(btn)
+        btn_layout.addWidget(btn)
+        btn_layout.addStretch()
+        layout.addLayout(btn_layout)
         
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
@@ -167,8 +190,11 @@ class MainWindow(QMainWindow):
         self.net_os = QCheckBox("Определение ОС")
         self.net_version = QCheckBox("Определение версий служб")
         self.net_version.setChecked(True)
+        self.net_detailed = QCheckBox("Детальный вывод (MAC, производитель)")
+        self.net_detailed.setChecked(True)
         layout.addWidget(self.net_os)
         layout.addWidget(self.net_version)
+        layout.addWidget(self.net_detailed)
         
         layout.addStretch()
         self.tabs.addTab(tab, "Сканирование сети")
@@ -176,13 +202,13 @@ class MainWindow(QMainWindow):
     def setup_ports_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
         layout.setContentsMargins(20, 20, 20, 20)
         
         form_layout = QFormLayout()
         form_layout.setSpacing(8)
         
-        self.ports_target = QLineEdit("192.168.25.1")
+        self.ports_target = QLineEdit("192.168.1.1")
         form_layout.addRow("IP-адрес:", self.ports_target)
         
         self.ports_range = QLineEdit("1-1024")
@@ -192,26 +218,30 @@ class MainWindow(QMainWindow):
         self.ports_all.toggled.connect(self.toggle_all_ports)
         form_layout.addRow("", self.ports_all)
         
-        hint = QLabel("Пример: 1-1024 или 22,80,443")
+        hint = QLabel("Пример: 1-1024, 22,80,443, 1-1000,8080,3306")
         hint.setStyleSheet("color: gray; font-size: 9pt")
         form_layout.addRow("", hint)
         
         self.ports_timeout = QDoubleSpinBox()
         self.ports_timeout.setRange(0.1, 10.0)
-        self.ports_timeout.setValue(1.0)
+        self.ports_timeout.setValue(0.5)
         self.ports_timeout.setSuffix(" сек")
         form_layout.addRow("Таймаут:", self.ports_timeout)
         
         self.ports_threads = QSpinBox()
-        self.ports_threads.setRange(1, 500)
-        self.ports_threads.setValue(150)
+        self.ports_threads.setRange(1, 1000)
+        self.ports_threads.setValue(300)
+        self.ports_threads.setSuffix(" потоков")
         form_layout.addRow("Количество потоков:", self.ports_threads)
         
         layout.addLayout(form_layout)
         
+        btn_layout = QHBoxLayout()
         btn = QPushButton("Начать сканирование")
         btn.clicked.connect(self.start_ports_scan)
-        layout.addWidget(btn)
+        btn_layout.addWidget(btn)
+        btn_layout.addStretch()
+        layout.addLayout(btn_layout)
         
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
@@ -223,7 +253,10 @@ class MainWindow(QMainWindow):
         
         self.ports_version = QCheckBox("Определение версий служб")
         self.ports_version.setChecked(True)
+        self.ports_banner = QCheckBox("Захват баннера (может занять больше времени)")
+        self.ports_banner.setChecked(False)
         layout.addWidget(self.ports_version)
+        layout.addWidget(self.ports_banner)
         
         layout.addStretch()
         self.tabs.addTab(tab, "Сканирование портов")
@@ -231,13 +264,13 @@ class MainWindow(QMainWindow):
     def setup_full_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
         layout.setContentsMargins(20, 20, 20, 20)
         
         form_layout = QFormLayout()
         form_layout.setSpacing(8)
         
-        self.full_ip = QLineEdit("192.168.25.1-254")
+        self.full_ip = QLineEdit("192.168.1.1-254")
         form_layout.addRow("IP-диапазон:", self.full_ip)
         
         self.full_ports = QLineEdit("1-1024")
@@ -249,20 +282,24 @@ class MainWindow(QMainWindow):
         
         self.full_timeout = QDoubleSpinBox()
         self.full_timeout.setRange(0.1, 10.0)
-        self.full_timeout.setValue(1.0)
+        self.full_timeout.setValue(0.5)
         self.full_timeout.setSuffix(" сек")
         form_layout.addRow("Таймаут:", self.full_timeout)
         
         self.full_threads = QSpinBox()
         self.full_threads.setRange(1, 500)
         self.full_threads.setValue(150)
+        self.full_threads.setSuffix(" потоков")
         form_layout.addRow("Количество потоков:", self.full_threads)
         
         layout.addLayout(form_layout)
         
+        btn_layout = QHBoxLayout()
         btn = QPushButton("Начать сканирование")
         btn.clicked.connect(self.start_full_scan)
-        layout.addWidget(btn)
+        btn_layout.addWidget(btn)
+        btn_layout.addStretch()
+        layout.addLayout(btn_layout)
         
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
@@ -287,7 +324,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
         layout.setContentsMargins(20, 20, 20, 20)
         
-        self.vuln_url = QLineEdit("http://192.168.25.1")
+        self.vuln_url = QLineEdit("http://192.168.1.1")
         layout.addWidget(QLabel("URL:"))
         layout.addWidget(self.vuln_url)
         
@@ -346,7 +383,7 @@ class MainWindow(QMainWindow):
         
         self.port_detail = QTextEdit()
         self.port_detail.setReadOnly(True)
-        self.port_detail.setMaximumHeight(150)
+        self.port_detail.setMaximumHeight(120)
         self.port_detail.setFont(QFont("Consolas", 9))
         layout.addWidget(self.port_detail)
         
@@ -355,7 +392,8 @@ class MainWindow(QMainWindow):
 
     def load_ports_info(self):
         common_ports = [21,22,23,25,53,80,110,111,135,139,143,443,445,993,995,
-                        1433,1723,3306,3389,5432,5900,6379,8080,8443,27017]
+                        1433,1723,3306,3389,5432,5900,6379,8080,8443,27017,3000,
+                        5000,8000,8888,9000,9200,3128,25565,27015,2375,6443]
         
         self.ports_table.setRowCount(len(common_ports))
         
@@ -407,11 +445,10 @@ class MainWindow(QMainWindow):
         
         service = self.port_db.get_service(port)
         if service:
-            detail = f"""
-=== Информация о порте {port} ===
-Служба: {service['name']}
-Протокол: {service.get('protocol', 'tcp')}
-Описание: {service.get('description', 'Нет описания')}"""
+            detail = f"=== Информация о порте {port} ===\n"
+            detail += f"Служба: {service['name']}\n"
+            detail += f"Протокол: {service.get('protocol', 'tcp')}\n"
+            detail += f"Описание: {service.get('description', 'Нет описания')}"
             
             if 'vulnerabilities' in service and service['vulnerabilities']:
                 detail += "\n\nИзвестные уязвимости:\n  - " + "\n  - ".join(service['vulnerabilities'])
@@ -423,7 +460,8 @@ class MainWindow(QMainWindow):
             "error": "#cc0000",
             "success": "#008800",
             "warning": "#cc8800",
-            "info": "#0066cc"
+            "info": "#0066cc",
+            "progress": "#4CAF50"
         }
         color = colors.get(tag, "#000000")
         self.output.setTextColor(QColor(color))
@@ -433,13 +471,117 @@ class MainWindow(QMainWindow):
     def clear_output(self):
         self.output.clear()
 
+    def stop_scan(self):
+        self.stop_flag.set()
+        self.log("Остановка сканирования...", "warning")
+        self.btn_stop.setEnabled(False)
+
+    def start_scan(self, worker):
+        self.stop_flag.clear()
+        self.scanning = True
+        self.btn_save.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.status_label.setText("Сканирование...")
+        self.current_worker = worker
+        worker.signals.log.connect(self.log)
+        worker.signals.progress.connect(self.update_progress)
+        worker.signals.finished.connect(self.scan_finished)
+        worker.signals.stopped.connect(self.scan_stopped)
+        self.threadpool.start(worker)
+
+    def scan_finished(self, results, status):
+        self.scanning = False
+        self.btn_save.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.progress.setVisible(False)
+        self.progress_label.setText("")
+        self.status_label.setText("Готов к работе")
+        self.last_results = results
+        self.last_type = status
+        if results:
+            self.log(f"Сканирование завершено. Найдено {len(results)} устройств/портов.", "success")
+
+    def scan_stopped(self):
+        self.scanning = False
+        self.btn_save.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.progress.setVisible(False)
+        self.progress_label.setText("")
+        self.status_label.setText("Сканирование остановлено")
+        self.log("Сканирование остановлено пользователем", "warning")
+
+    def update_progress(self, current, total):
+        if total > 0:
+            percent = int(current / total * 100)
+            self.progress.setRange(0, total)
+            self.progress.setValue(current)
+            self.progress_label.setText(f"{current}/{total} ({percent}%)")
+
+    def parse_ip_range(self, ip_range):
+        ips = []
+        ip_range = ip_range.strip()
+        
+        if '-' in ip_range:
+            parts = ip_range.split('-')
+            start = parts[0].strip()
+            end = parts[1].strip()
+            
+            start_parts = start.split('.')
+            if len(start_parts) == 4:
+                base = '.'.join(start_parts[:3])
+                start_num = int(start_parts[3])
+                
+                if '.' in end:
+                    end_num = int(end.split('.')[3])
+                else:
+                    end_num = int(end)
+                
+                for i in range(start_num, min(end_num + 1, 255)):
+                    ips.append(f"{base}.{i}")
+        elif '/' in ip_range:
+            try:
+                network = ipaddress.ip_network(ip_range, strict=False)
+                ips = [str(ip) for ip in network.hosts()]
+            except:
+                pass
+        else:
+            ips = [ip_range]
+        
+        return ips
+
+    def parse_ports(self, port_range):
+        ports = []
+        port_range = port_range.strip()
+        
+        if '-' in port_range:
+            try:
+                start, end = map(int, port_range.split('-'))
+                ports = list(range(start, min(end + 1, 65536)))
+            except:
+                pass
+        elif ',' in port_range:
+            for p in port_range.split(','):
+                try:
+                    ports.append(int(p.strip()))
+                except:
+                    pass
+        else:
+            try:
+                ports = [int(port_range)]
+            except:
+                pass
+        
+        return ports
+
     def save_results(self):
         if not hasattr(self, 'last_results') or not self.last_results:
             QMessageBox.warning(self, "Нет данных", "Сначала выполните сканирование")
             return
         
         filename, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить отчёт", "", "TXT файлы (*.txt);;JSON файлы (*.json);;CSV файлы (*.csv)"
+            self, "Сохранить отчёт", "", "TXT файлы (*.txt);;JSON файлы (*.json)"
         )
         
         if filename:
@@ -470,21 +612,27 @@ class MainWindow(QMainWindow):
 <head><meta charset="UTF-8"><title>Отчёт о сканировании</title>
 <style>
 body {{ font-family: Arial; margin: 20px; }}
-table {{ border-collapse: collapse; width: 100%; }}
+table {{ border-collapse: collapse; width: 100%; margin-top: 10px; }}
 th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; }}
 th {{ background-color: #4CAF50; color: white; }}
+tr:nth-child(even) {{ background-color: #f2f2f2; }}
 </style>
 </head>
 <body>
 <h1>Отчёт о сканировании IT-инфраструктуры</h1>
 <p>Дата: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
 <p>Тип сканирования: {getattr(self, 'last_type', 'unknown')}</p>
+<h2>Результаты</h2>
 <table>
-<tr><th>IP</th><th>MAC</th><th>Производитель</th><th>Открытые порты</th></tr>"""
+<tr><th>№</th><th>IP/Порт</th><th>MAC</th><th>Производитель/Служба</th><th>Детали</th></tr>"""
                 
-                for r in self.last_results:
-                    ports = ', '.join(map(str, r.get('open_ports', [])))
-                    html += f"<tr><td>{r.get('ip', 'N/A')}</td><td>{r.get('mac', 'N/A')}</td><td>{r.get('manufacturer', 'N/A')}</td><td>{ports}</td></tr>"
+                for i, r in enumerate(self.last_results, 1):
+                    if 'ip' in r:
+                        html += f"<tr><td>{i}</td><td>{r.get('ip', 'N/A')}</td><td>{r.get('mac', 'N/A')}</td><td>{r.get('manufacturer', 'N/A')}</td><td>{', '.join(map(str, r.get('open_ports', [])))}</td></tr>"
+                    elif 'port' in r:
+                        html += f"<tr><td>{i}</td><td>{r.get('port', 'N/A')}/tcp</td><td>{r.get('status', 'N/A')}</td><td>{r.get('service', 'N/A')}</td><td>{r.get('version', '')}</td></tr>"
+                    else:
+                        html += f"<tr><td>{i}</td><td>{r}</td><td colspan='3'></td></tr>"
                 
                 html += "</table></body></html>"
                 
@@ -494,212 +642,249 @@ th {{ background-color: #4CAF50; color: white; }}
             except Exception as e:
                 QMessageBox.critical(self, "Ошибка", f"Не удалось экспортировать: {e}")
 
-    def parse_ip_range(self, ip_range):
-        ips = []
-        if '-' in ip_range:
-            parts = ip_range.split('-')
-            start = parts[0].strip()
-            end = parts[1].strip()
-            start_parts = start.split('.')
-            if len(start_parts) == 4:
-                base = '.'.join(start_parts[:3])
-                start_num = int(start_parts[3])
-                end_num = int(end) if '.' not in end else int(end.split('.')[3])
-                for i in range(start_num, end_num + 1):
-                    ips.append(f"{base}.{i}")
-        elif '/' in ip_range:
-            network = ipaddress.ip_network(ip_range, strict=False)
-            ips = [str(ip) for ip in network.hosts()]
-        else:
-            ips = [ip_range]
-        return ips
-
-    def parse_ports(self, port_range):
-        ports = []
-        if '-' in port_range:
-            start, end = map(int, port_range.split('-'))
-            ports = list(range(start, end + 1))
-        elif ',' in port_range:
-            ports = [int(p.strip()) for p in port_range.split(',')]
-        else:
-            ports = [int(port_range)]
-        return ports
-
-    def start_scan(self, worker):
-        self.scanning = True
-        self.btn_save.setEnabled(False)
-        self.progress.setVisible(True)
-        self.progress.setRange(0, 0)
-        self.status_label.setText("Сканирование...")
-        worker.signals.log.connect(self.log)
-        worker.signals.finished.connect(self.scan_finished)
-        worker.signals.results.connect(self.scan_results)
-        self.threadpool.start(worker)
-
-    def scan_finished(self):
-        self.scanning = False
-        self.btn_save.setEnabled(True)
-        self.progress.setVisible(False)
-        self.status_label.setText("Готов к работе")
-
-    def scan_results(self, results, status):
-        self.last_results = results
-        self.last_type = status
-        self.log(f"Сканирование завершено. Найдено {len(results)} устройств.", "success")
+    def export_csv(self):
+        if not hasattr(self, 'last_results') or not self.last_results:
+            QMessageBox.warning(self, "Нет данных", "Сначала выполните сканирование")
+            return
+        
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Экспорт в CSV", "", "CSV файлы (*.csv)"
+        )
+        
+        if filename:
+            try:
+                import csv
+                with open(filename, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f)
+                    if self.last_type == "ports":
+                        writer.writerow(['Port', 'Status', 'Service', 'Version'])
+                        for r in self.last_results:
+                            writer.writerow([r.get('port', ''), r.get('status', ''), r.get('service', ''), r.get('version', '')])
+                    else:
+                        writer.writerow(['IP', 'MAC', 'Manufacturer', 'Open Ports', 'Services'])
+                        for r in self.last_results:
+                            writer.writerow([r.get('ip', ''), r.get('mac', ''), r.get('manufacturer', ''), 
+                                           '|'.join(map(str, r.get('open_ports', []))), 
+                                           '|'.join(r.get('services', []))])
+                self.log(f"CSV отчёт сохранён в {filename}", "success")
+            except Exception as e:
+                QMessageBox.critical(self, "Ошибка", f"Не удалось экспортировать: {e}")
 
     def start_network_scan(self):
-        def scan():
-            results = []
-            ips = self.parse_ip_range(self.net_ip.text())
+        def scan(stop_flag):
+            ip_range = self.net_ip.text()
             timeout = self.net_timeout.value()
             threads = self.net_threads.value()
+            detailed = self.net_detailed.isChecked()
             
-            self.log(f"\nСканирование сети: {len(ips)} адресов")
+            ips = self.parse_ip_range(ip_range)
+            if not ips:
+                self.log("Ошибка: не удалось распознать IP-диапазон", "error")
+                return []
             
-            ip_queue = queue.Queue()
-            for ip in ips:
-                ip_queue.put(ip)
+            self.log(f"Сканирование сети: {len(ips)} адресов, потоков: {threads}")
+            self.log(f"Диапазон: {ip_range}")
             
-            lock = threading.Lock()
+            results = []
+            results_lock = threading.Lock()
+            processed = 0
+            total = len(ips)
             
-            def worker():
-                while True:
-                    try:
-                        ip = ip_queue.get_nowait()
-                    except queue.Empty:
-                        break
+            def scan_ip(ip):
+                nonlocal processed
+                if stop_flag.is_set():
+                    return None
+                
+                if self.scanner._is_host_up(ip, timeout):
+                    mac = self.scanner._get_mac_address(ip) if detailed else ""
+                    mac_pattern = r'^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'
                     
-                    if self.scanner._is_host_up(ip, timeout):
-                        mac = self.scanner._get_mac_address(ip)
-                        mac_pattern = r'^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'
-                        
-                        if mac and re.match(mac_pattern, mac, re.IGNORECASE):
-                            manufacturer = self.mac_db.get_vendor(mac)
-                            with lock:
-                                results.append({'ip': ip, 'mac': mac, 'manufacturer': manufacturer})
-                                self.log(f"[+] {ip} - {mac} ({manufacturer})", "success")
-                        else:
-                            with lock:
-                                results.append({'ip': ip, 'mac': 'N/A', 'manufacturer': 'Не определен'})
-                                self.log(f"[+] {ip} - активен", "success")
-                    ip_queue.task_done()
+                    if mac and re.match(mac_pattern, mac, re.IGNORECASE):
+                        manufacturer = self.mac_db.get_vendor(mac)
+                        result = {'ip': ip, 'mac': mac, 'manufacturer': manufacturer}
+                        self.log(f"[+] {ip} - {mac} ({manufacturer})", "success")
+                    else:
+                        result = {'ip': ip, 'mac': 'N/A', 'manufacturer': 'Не определен'}
+                        self.log(f"[+] {ip} - активен", "success")
+                    
+                    with results_lock:
+                        results.append(result)
+                
+                with results_lock:
+                    processed += 1
+                    if processed % 50 == 0:
+                        self.log(f"Прогресс: {processed}/{total}", "progress")
+                
+                return None
             
-            threads_list = []
-            for _ in range(min(threads, len(ips))):
-                t = threading.Thread(target=worker, daemon=True)
-                t.start()
-                threads_list.append(t)
-            
-            for t in threads_list:
-                t.join()
+            with ThreadPoolExecutor(max_workers=threads) as executor:
+                futures = [executor.submit(scan_ip, ip) for ip in ips]
+                for future in as_completed(futures):
+                    if stop_flag.is_set():
+                        executor.shutdown(wait=False)
+                        break
+                    future.result()
             
             return results
         
-        worker = ScanWorker(scan)
+        worker = ScanWorker(scan, self.stop_flag)
         self.start_scan(worker)
 
     def start_ports_scan(self):
-        def scan():
+        def scan(stop_flag):
             target = self.ports_target.text()
             port_range = self.ports_range.text()
             timeout = self.ports_timeout.value()
             threads = self.ports_threads.value()
+            version_detect = self.ports_version.isChecked()
+            banner_grab = self.ports_banner.isChecked()
             
             if not self.scanner._is_host_up(target, timeout):
                 self.log(f"Хост {target} недоступен", "error")
                 return []
             
             ports = self.parse_ports(port_range)
-            self.log(f"Сканирование {target}, портов: {len(ports)}")
+            if not ports:
+                self.log("Ошибка: не удалось распознать диапазон портов", "error")
+                return []
+            
+            self.log(f"Сканирование {target}, портов: {len(ports)}, потоков: {threads}")
+            self.log(f"Таймаут: {timeout} сек, определение версий: {'вкл' if version_detect else 'выкл'}")
             
             results = []
-            port_queue = queue.Queue()
-            for port in ports:
-                port_queue.put(port)
+            results_lock = threading.Lock()
+            processed = 0
+            total = len(ports)
             
-            lock = threading.Lock()
-            scanned = 0
+            def scan_port(port):
+                nonlocal processed
+                if stop_flag.is_set():
+                    return None
+                
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(timeout)
+                result = sock.connect_ex((target, port))
+                sock.close()
+                
+                with results_lock:
+                    processed += 1
+                    if processed % 100 == 0:
+                        self.log(f"Прогресс: {processed}/{total}", "progress")
+                
+                if result == 0:
+                    service_info = self.port_db.get_service(port)
+                    service_name = service_info['name'] if service_info else 'unknown'
+                    
+                    version = ''
+                    if version_detect:
+                        try:
+                            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                            sock.settimeout(timeout)
+                            sock.connect((target, port))
+                            if banner_grab:
+                                sock.send(b"\r\n")
+                                banner = sock.recv(1024).decode('utf-8', errors='ignore')
+                                version = banner.strip()[:50]
+                            sock.close()
+                        except:
+                            pass
+                    
+                    with results_lock:
+                        results.append({'port': port, 'status': 'open', 'service': service_name, 'version': version})
+                    self.log(f"[+] Порт {port} открыт: {service_name}" + (f" ({version})" if version else ""), "success")
+                
+                return None
             
-            def worker():
-                nonlocal scanned
-                while True:
-                    try:
-                        port = port_queue.get_nowait()
-                    except queue.Empty:
+            with ThreadPoolExecutor(max_workers=threads) as executor:
+                futures = [executor.submit(scan_port, port) for port in ports]
+                for future in as_completed(futures):
+                    if stop_flag.is_set():
+                        executor.shutdown(wait=False)
                         break
-                    
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    sock.settimeout(timeout)
-                    result = sock.connect_ex((target, port))
-                    sock.close()
-                    
-                    with lock:
-                        scanned += 1
-                        if scanned % 100 == 0:
-                            self.log(f"Прогресс: {scanned}/{len(ports)}", "info")
-                    
-                    if result == 0:
-                        service_info = self.port_db.get_service(port)
-                        service_name = service_info['name'] if service_info else 'unknown'
-                        with lock:
-                            results.append({'port': port, 'status': 'open', 'service': service_name})
-                        self.log(f"[+] Порт {port} открыт: {service_name}", "success")
-                    
-                    port_queue.task_done()
-            
-            threads_list = []
-            for _ in range(min(threads, len(ports))):
-                t = threading.Thread(target=worker, daemon=True)
-                t.start()
-                threads_list.append(t)
-            
-            for t in threads_list:
-                t.join()
+                    future.result()
             
             return results
         
-        worker = ScanWorker(scan)
+        worker = ScanWorker(scan, self.stop_flag)
         self.start_scan(worker)
 
     def start_full_scan(self):
-        def scan():
+        def scan(stop_flag):
             ip_range = self.full_ip.text()
             port_range = self.full_ports.text()
             timeout = self.full_timeout.value()
             threads = self.full_threads.value()
+            version_detect = self.full_version.isChecked()
             
             ips = self.parse_ip_range(ip_range)
             ports = self.parse_ports(port_range)
+            
+            if not ips or not ports:
+                self.log("Ошибка: не удалось распознать IP-диапазон или порты", "error")
+                return []
             
             self.log(f"Поиск живых хостов...")
             
             live_hosts = []
             for ip in ips:
+                if stop_flag.is_set():
+                    return []
                 if self.scanner._is_host_up(ip, timeout):
                     live_hosts.append(ip)
                     self.log(f"[+] {ip} - активен", "success")
             
             if not live_hosts:
+                self.log("Живые хосты не найдены", "warning")
                 return []
             
             self.log(f"Сканирование портов на {len(live_hosts)} хостах...")
+            self.log(f"Всего проверок: {len(live_hosts) * len(ports)}")
             
             all_results = []
-            for ip in live_hosts:
-                host_info = {'ip': ip, 'open_ports': []}
+            total_checks = len(live_hosts) * len(ports)
+            processed = 0
+            results_lock = threading.Lock()
+            
+            def scan_host(ip):
+                nonlocal processed
+                host_info = {'ip': ip, 'open_ports': [], 'services': []}
+                
                 for port in ports:
+                    if stop_flag.is_set():
+                        return None
+                    
                     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     sock.settimeout(timeout)
                     result = sock.connect_ex((ip, port))
                     sock.close()
+                    
+                    with results_lock:
+                        processed += 1
+                        if processed % 100 == 0:
+                            self.log(f"Прогресс: {processed}/{total_checks}", "progress")
+                    
                     if result == 0:
+                        service_info = self.port_db.get_service(port)
+                        service_name = service_info['name'] if service_info else 'unknown'
                         host_info['open_ports'].append(port)
-                        self.log(f"  {ip}:{port} открыт", "success")
-                all_results.append(host_info)
+                        host_info['services'].append(service_name)
+                        self.log(f"  {ip}:{port} открыт: {service_name}", "success")
+                
+                return host_info
+            
+            with ThreadPoolExecutor(max_workers=threads) as executor:
+                futures = [executor.submit(scan_host, ip) for ip in live_hosts]
+                for future in as_completed(futures):
+                    if stop_flag.is_set():
+                        executor.shutdown(wait=False)
+                        break
+                    result = future.result()
+                    if result:
+                        all_results.append(result)
             
             return all_results
         
-        worker = ScanWorker(scan)
+        worker = ScanWorker(scan, self.stop_flag)
         self.start_scan(worker)
 
     def check_sql(self):
@@ -709,6 +894,9 @@ th {{ background-color: #4CAF50; color: white; }}
         self.log("Поиск директорий (заглушка)", "info")
 
     def check_cves(self):
+        if not hasattr(self, 'last_results') or not self.last_results:
+            self.log("Сначала выполните сканирование портов!", "warning")
+            return
         self.log("Проверка CVE (заглушка)", "info")
 
     def check_port_cve(self):
@@ -718,48 +906,16 @@ th {{ background-color: #4CAF50; color: white; }}
 
     def setup_styles(self):
         self.setStyleSheet("""
-            QMainWindow {
-                background-color: #f0f0f0;
-            }
-            QTabWidget::pane {
-                border: 1px solid #c0c0c0;
-                background: white;
-            }
-            QTabBar::tab {
-                padding: 8px 16px;
-                background: #e0e0e0;
-                margin-right: 2px;
-            }
-            QTabBar::tab:selected {
-                background: white;
-                border-bottom: 2px solid #4CAF50;
-            }
-            QPushButton {
-                padding: 6px 12px;
-                background: #4CAF50;
-                color: white;
-                border: none;
-                border-radius: 4px;
-            }
-            QPushButton:hover {
-                background: #45a049;
-            }
-            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-                padding: 4px;
-                border: 1px solid #c0c0c0;
-                border-radius: 3px;
-            }
-            QCheckBox {
-                spacing: 8px;
-            }
-            QTableWidget {
-                alternate-background-color: #f9f9f9;
-            }
-            QHeaderView::section {
-                background-color: #e0e0e0;
-                padding: 4px;
-                border: 1px solid #c0c0c0;
-            }
+            QMainWindow { background-color: #f0f0f0; }
+            QTabWidget::pane { border: 1px solid #c0c0c0; background: white; }
+            QTabBar::tab { padding: 8px 16px; background: #e0e0e0; margin-right: 2px; }
+            QTabBar::tab:selected { background: white; border-bottom: 2px solid #4CAF50; }
+            QPushButton { padding: 6px 12px; background: #4CAF50; color: white; border: none; border-radius: 4px; }
+            QPushButton:hover { background: #45a049; }
+            QLineEdit, QSpinBox, QDoubleSpinBox { padding: 4px; border: 1px solid #c0c0c0; border-radius: 3px; }
+            QCheckBox { spacing: 8px; }
+            QTableWidget { alternate-background-color: #f9f9f9; }
+            QHeaderView::section { background-color: #e0e0e0; padding: 4px; border: 1px solid #c0c0c0; }
         """)
 
 
